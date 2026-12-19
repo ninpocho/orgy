@@ -5,7 +5,6 @@
 //!   支持 `--network none` 或独立受限网桥（配合 `DOCKER-USER` 阻断 `100.64.0.0/10`、
 //!   RFC1918 私网与 `169.254.0.0/16` 云元数据地址）、CPU/内存/PID 限额与取消即 `docker rm -f`。
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -294,6 +293,7 @@ impl SandboxDriver for DockerSandboxDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::time::Duration;
 
     #[test]
