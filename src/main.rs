@@ -14,6 +14,7 @@ mod git;
 mod handoff;
 mod process;
 mod prompt;
+mod runtime;
 mod supervisor;
 
 use std::process::ExitCode;

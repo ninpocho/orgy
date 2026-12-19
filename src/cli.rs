@@ -36,6 +36,31 @@ pub enum Command {
     },
     /// 查看任务状态
     Status,
+    /// 作为执行节点主动出站连接 ordo 控制面（Phase 1）
+    Agent {
+        /// ordo 控制面 ConnectRPC 地址
+        #[arg(long, env = "ORGY_ORDO_URL", default_value = "http://127.0.0.1:8080")]
+        ordo_url: String,
+        /// 拥有 runner:register / runner:lease 的 Bearer Token
+        #[arg(long, env = "ORGY_RUNNER_TOKEN", default_value = "dev-runner-token")]
+        token: String,
+        /// 稳定节点标识（例如 local-win-01、oracle-exec-01）
+        #[arg(long, env = "ORGY_NODE_ID", default_value = "local-win-01")]
+        node_id: String,
+        /// 逗号分隔的能力标签（例如 sandbox.worktree,harness.dsh,harness.agy）
+        #[arg(
+            long,
+            env = "ORGY_CAPABILITIES",
+            default_value = "sandbox.worktree,harness.dsh"
+        )]
+        capabilities: String,
+        /// 最大并发槽位
+        #[arg(long, default_value_t = 2)]
+        max_concurrency: u32,
+        /// 仅执行一轮拉单后退出（用于联调测试）
+        #[arg(long, default_value_t = false)]
+        once: bool,
+    },
 }
 
 /// 命令分发。返回值即进程退出码：0 成功，1 任务未通过。
@@ -48,6 +73,32 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
         Command::Run { task_id } => run(cwd, &task_id),
         Command::Status => {
             status(cwd)?;
+            Ok(0)
+        }
+        Command::Agent {
+            ordo_url,
+            token,
+            node_id,
+            capabilities,
+            max_concurrency,
+            once,
+        } => {
+            let caps: Vec<String> = capabilities
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            crate::control::run_agent_blocking(crate::control::AgentConfig {
+                ordo_url,
+                token,
+                node_id,
+                profile: yezelhlev::ordo::orgy::v1::RunnerProfile::Full,
+                capabilities: caps,
+                max_concurrency,
+                lease_ttl_seconds: 60,
+                once,
+            })?;
             Ok(0)
         }
         Command::Prepare { task_id } => {
