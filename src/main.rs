@@ -5,6 +5,7 @@
 
 mod adapter;
 mod cli;
+mod collab;
 mod config;
 mod control;
 mod db;
@@ -12,9 +13,13 @@ mod digest;
 mod error;
 mod git;
 mod handoff;
+mod harness;
+mod patch_guard;
 mod process;
 mod prompt;
+mod publish;
 mod runtime;
+mod sandbox;
 mod supervisor;
 
 use std::process::ExitCode;

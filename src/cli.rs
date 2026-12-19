@@ -57,6 +57,22 @@ pub enum Command {
         /// 最大并发槽位
         #[arg(long, default_value_t = 2)]
         max_concurrency: u32,
+        /// 沙箱驱动模式：worktree（本机隔离）或 docker（容器隔离）
+        #[arg(long, env = "ORGY_SANDBOX_MODE", default_value = "worktree")]
+        sandbox_mode: String,
+        /// Docker 沙箱镜像（仅 sandbox_mode=docker 时生效）
+        #[arg(
+            long,
+            env = "ORGY_DOCKER_IMAGE",
+            default_value = "ninpocho/orgy-sandbox:latest"
+        )]
+        docker_image: String,
+        /// 沙箱与发布临时目录根路径
+        #[arg(long, env = "ORGY_WORK_ROOT", default_value = ".orgy-agent-work")]
+        work_root: std::path::PathBuf,
+        /// 仅执行控制面干跑（不启动真实 Harness，用于快速验证链路）
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
         /// 仅执行一轮拉单后退出（用于联调测试）
         #[arg(long, default_value_t = false)]
         once: bool,
@@ -81,6 +97,10 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
             node_id,
             capabilities,
             max_concurrency,
+            sandbox_mode,
+            docker_image,
+            work_root,
+            dry_run,
             once,
         } => {
             let caps: Vec<String> = capabilities
@@ -97,6 +117,14 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
                 capabilities: caps,
                 max_concurrency,
                 lease_ttl_seconds: 60,
+                sandbox_mode,
+                docker_image,
+                work_root: if work_root.is_absolute() {
+                    work_root
+                } else {
+                    cwd.join(work_root)
+                },
+                dry_run,
                 once,
             })?;
             Ok(0)
