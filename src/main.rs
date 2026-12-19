@@ -6,6 +6,7 @@
 mod adapter;
 mod cli;
 mod config;
+mod control;
 mod db;
 mod digest;
 mod error;
