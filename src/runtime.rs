@@ -1,8 +1,7 @@
-//! Phase 1 执行层核心抽象：`SandboxDriver` 与 `HarnessAdapter`。
+//! 执行层核心抽象：`SandboxDriver` 与 `HarnessAdapter`。
 //!
-//! 严守跨平台原则（不写死 Windows / Linux amd64 / arm64），也不把具体 CLI 参数
-//! 或容器镜像泄漏到 `yezelhlev` 契约中。M1.2 将落地 `DockerSandboxDriver`、
-//! `WorktreeSandboxDriver`、`DshAdapter` 与 `AgyAdapter`。
+//! 保持跨平台抽象（支持 Windows 与 Linux amd64/arm64），且不将具体 CLI 参数
+//! 或容器镜像耦合进外部协议契约。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -51,16 +50,6 @@ pub trait SandboxDriver: Send + Sync {
     fn capability_tag(&self) -> &'static str;
     fn exec(&self, handle: &SandboxHandle, req: &SandboxExecRequest) -> Result<SandboxExecOutput>;
     fn destroy(&self, handle: &SandboxHandle) -> Result<()>;
-}
-
-/// 单轮角色调用结果（供 `RoleCollabEngine` 驱动 coder ↔ reviewer 接力）。
-#[derive(Debug, Clone)]
-pub struct RoleTurnResult {
-    pub role: String,
-    pub agent_profile: String,
-    pub exit_code: Option<i32>,
-    pub summary: String,
-    pub wall_ms: u64,
 }
 
 /// 外部 Harness CLI 适配器抽象（`dsh` API Key、`agy` OAuth、未来 `codex`/`opencode`）。

@@ -1,19 +1,23 @@
-//! 命令行入口：`init` / `run` / `status`（M0.md §7.1）。
+//! 命令行入口：`run`（独立本地多角色协作）与 `agent`（契约驱动的分布式执行节点）。
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use yezelhlev::ordo::orgy::v1::{CodeTaskSpec, RoleAssignment, RunnerProfile};
 
-use crate::db::Db;
-use crate::error::{Error, Result};
-use crate::git::Repo;
-use crate::supervisor::{db_path, Supervisor, ACCEPTED_REF};
+use orgy::collab::{SandboxRoleRunner, execute_code_task_collab};
+use orgy::control::{AgentConfig, run_agent_blocking};
+use orgy::error::Result;
+use orgy::harness::HarnessRegistry;
+use orgy::sandbox::{DockerSandboxConfig, DockerSandboxDriver, WorktreeSandboxDriver};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "orgy",
     version,
-    about = "ORGY：单机多智能体研发流水线（M0 极简原型）"
+    about = "沙箱化多智能体代码协作与执行引擎（支持独立本地运行或对接 yezelhlev 契约控制面）"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -22,26 +26,55 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// 在仓库中创建 .orgy/ 目录、状态库与初始 accepted ref
-    Init,
-    /// 执行一个任务（M0 仅完成 FRESH 判定，其余步骤待实现）
+    /// 在本地独立执行一次多角色代码协作任务（Coder → Verify → Reviewer），产出纯文件树 Patch 与评审报告
     Run {
-        /// 任务 ID，例如 T-1
-        task_id: String,
+        /// 目标 Git 仓库 URL 或本地路径
+        #[arg(long, default_value = ".")]
+        repo: String,
+        /// 基线分支或提交引用
+        #[arg(long, default_value = "HEAD")]
+        base_ref: String,
+        /// 任务目标描述
+        #[arg(long)]
+        goal: String,
+        /// Coder 角色 Agent 配置（如 agy:helium、dsh:default）
+        #[arg(long, default_value = "agy:helium")]
+        coder: String,
+        /// Reviewer 角色 Agent 配置（如 agy:neon、dsh:default）
+        #[arg(long, default_value = "agy:neon")]
+        reviewer: String,
+        /// 最大协作轮次
+        #[arg(long, default_value_t = 3)]
+        max_rounds: u32,
+        /// 每轮编码后执行的验证命令（可重复指定）
+        #[arg(long = "verify")]
+        verify_commands: Vec<String>,
+        /// 单轮超时秒数
+        #[arg(long, default_value_t = 300)]
+        turn_timeout_secs: u64,
+        /// 沙箱驱动模式：worktree（本机隔离）或 docker（容器隔离）
+        #[arg(long, env = "ORGY_SANDBOX_MODE", default_value = "worktree")]
+        sandbox_mode: String,
+        /// Docker 沙箱镜像（仅 sandbox_mode=docker 时生效）
+        #[arg(
+            long,
+            env = "ORGY_DOCKER_IMAGE",
+            default_value = "orgy-sandbox:latest"
+        )]
+        docker_image: String,
+        /// 沙箱临时工作目录根路径
+        #[arg(long, env = "ORGY_WORK_ROOT", default_value = ".orgy-work")]
+        work_root: PathBuf,
+        /// 产物输出目录（写出 changes.patch 与 review-report.md；默认仅打印摘要）
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
-    /// 准备任务工作区并记录启动指纹（M0 调试命令，不启动 CLI）
-    Prepare {
-        /// 任务 ID，例如 T-1
-        task_id: String,
-    },
-    /// 查看任务状态
-    Status,
-    /// 作为执行节点主动出站连接 ordo 控制面（Phase 1）
+    /// 作为无入站执行节点主动出站对接遵循 yezelhlev.ordo.orgy.v1 契约的控制面
     Agent {
-        /// ordo 控制面 ConnectRPC 地址
+        /// 控制面 ConnectRPC 地址
         #[arg(long, env = "ORGY_ORDO_URL", default_value = "http://127.0.0.1:8080")]
         ordo_url: String,
-        /// 拥有 runner:register / runner:lease 的 Bearer Token
+        /// 拥有 runner:register / runner:lease 权限的 Bearer Token
         #[arg(long, env = "ORGY_RUNNER_TOKEN", default_value = "dev-runner-token")]
         token: String,
         /// 稳定节点标识（例如 local-win-01、oracle-exec-01）
@@ -65,12 +98,12 @@ pub enum Command {
         #[arg(
             long,
             env = "ORGY_DOCKER_IMAGE",
-            default_value = "ninpocho/orgy-sandbox:latest"
+            default_value = "orgy-sandbox:latest"
         )]
         docker_image: String,
         /// 沙箱与发布临时目录根路径
         #[arg(long, env = "ORGY_WORK_ROOT", default_value = ".orgy-agent-work")]
-        work_root: std::path::PathBuf,
+        work_root: PathBuf,
         /// 仅执行控制面干跑（不启动真实 Harness，用于快速验证链路）
         #[arg(long, default_value_t = false)]
         dry_run: bool,
@@ -80,17 +113,128 @@ pub enum Command {
     },
 }
 
-/// 命令分发。返回值即进程退出码：0 成功，1 任务未通过。
+/// 命令分发。返回值即进程退出码：0 成功，1 需人工接管或未通过。
 pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
     match cli.command {
-        Command::Init => {
-            init(cwd)?;
-            Ok(0)
-        }
-        Command::Run { task_id } => run(cwd, &task_id),
-        Command::Status => {
-            status(cwd)?;
-            Ok(0)
+        Command::Run {
+            repo,
+            base_ref,
+            goal,
+            coder,
+            reviewer,
+            max_rounds,
+            verify_commands,
+            turn_timeout_secs,
+            sandbox_mode,
+            docker_image,
+            work_root,
+            out_dir,
+        } => {
+            let resolved_work_root = if work_root.is_absolute() {
+                work_root
+            } else {
+                cwd.join(work_root)
+            };
+            let resolved_repo = if Path::new(&repo).exists() {
+                fs::canonicalize(&repo)
+                    .unwrap_or_else(|_| cwd.join(&repo))
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                repo
+            };
+
+            let spec = CodeTaskSpec {
+                repo_url: resolved_repo,
+                base_ref,
+                goal_summary: goal,
+                role_assignments: vec![
+                    RoleAssignment {
+                        role: "coder".into(),
+                        agent_profile: coder,
+                        ..Default::default()
+                    },
+                    RoleAssignment {
+                        role: "reviewer".into(),
+                        agent_profile: reviewer,
+                        ..Default::default()
+                    },
+                ],
+                max_rounds: Some(max_rounds),
+                verification_commands: verify_commands,
+                ..Default::default()
+            };
+
+            let run_id = format!("local-{}", uuid::Uuid::new_v4());
+            let harnesses = HarnessRegistry::from_env();
+            let sandbox_root = resolved_work_root.join("sandboxes");
+            let log_root = resolved_work_root.join("logs");
+            let turn_timeout = Duration::from_secs(turn_timeout_secs.max(30));
+
+            let outcome = if sandbox_mode.eq_ignore_ascii_case("docker") {
+                let driver = DockerSandboxDriver::new(DockerSandboxConfig {
+                    image: docker_image,
+                    log_root,
+                    ..Default::default()
+                });
+                let runner = SandboxRoleRunner {
+                    driver: &driver,
+                    harnesses: &harnesses,
+                    inside_container: true,
+                };
+                execute_code_task_collab(
+                    &run_id,
+                    &spec,
+                    &sandbox_root,
+                    turn_timeout,
+                    &runner,
+                    None,
+                    |msg| println!("[orgy] {msg}"),
+                )?
+            } else {
+                let driver = WorktreeSandboxDriver::new(log_root);
+                let runner = SandboxRoleRunner {
+                    driver: &driver,
+                    harnesses: &harnesses,
+                    inside_container: false,
+                };
+                execute_code_task_collab(
+                    &run_id,
+                    &spec,
+                    &sandbox_root,
+                    turn_timeout,
+                    &runner,
+                    None,
+                    |msg| println!("[orgy] {msg}"),
+                )?
+            };
+
+            let verdict_label = if outcome.approved_by_reviewer {
+                "APPROVE"
+            } else if outcome.escalated_to_human {
+                "ESCALATE_HUMAN"
+            } else {
+                "REQUEST_CHANGES"
+            };
+            println!("最终结论   : {verdict_label}");
+            println!("完成轮次   : {}", outcome.rounds_completed);
+            println!("耗时       : {} ms", outcome.total_wall_ms);
+            println!("变更文件数 : {}", outcome.extracted_patch.changed_files.len());
+            println!("Patch 大小 : {} bytes", outcome.extracted_patch.bytes_len);
+            println!("SHA-256    : {}", outcome.extracted_patch.sha256_hex);
+
+            if let Some(dir) = out_dir {
+                let target = if dir.is_absolute() { dir } else { cwd.join(dir) };
+                fs::create_dir_all(&target)?;
+                let patch_path = target.join("changes.patch");
+                let report_path = target.join("review-report.md");
+                fs::write(&patch_path, &outcome.extracted_patch.unified_diff)?;
+                fs::write(&report_path, &outcome.review_report_markdown)?;
+                println!("已写出 Patch : {}", patch_path.display());
+                println!("已写出报告   : {}", report_path.display());
+            }
+
+            Ok(u8::from(!outcome.approved_by_reviewer))
         }
         Command::Agent {
             ordo_url,
@@ -110,11 +254,11 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
-            crate::control::run_agent_blocking(crate::control::AgentConfig {
+            run_agent_blocking(AgentConfig {
                 ordo_url,
                 token,
                 node_id,
-                profile: yezelhlev::ordo::orgy::v1::RunnerProfile::Full,
+                profile: RunnerProfile::Full,
                 capabilities: caps,
                 max_concurrency,
                 lease_ttl_seconds: 60,
@@ -130,141 +274,5 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
             })?;
             Ok(0)
         }
-        Command::Prepare { task_id } => {
-            let sup = Supervisor::open(cwd)?;
-            let ctx = sup.prepare_attempt(&task_id)?;
-            println!("任务       : {}", ctx.task_id);
-            println!("尝试序号   : {}", ctx.attempt_num);
-            println!("基线提交   : {}", ctx.base_commit);
-            println!("工作区     : {}", ctx.worktree.display());
-            println!("spec_digest: {}", short(&ctx.spec_digest));
-            println!("plan_digest: {}", short(&ctx.plan_digest));
-            println!("日志路径   : {}", ctx.log_path.display());
-            Ok(0)
-        }
     }
-}
-
-/// `orgy run`：FRESH 判定 → 准备 → 执行一次 Attempt → 输出 verdict。
-fn run(cwd: &Path, task_id: &str) -> Result<u8> {
-    let sup = Supervisor::open(cwd)?;
-    match sup.fresh_check(task_id)? {
-        crate::supervisor::Freshness::Fresh => {
-            println!("任务 {task_id} 已是 FRESH，无需重跑。");
-            return Ok(0);
-        }
-        crate::supervisor::Freshness::Stale(reason) => {
-            println!("任务 {task_id} 需要执行，原因：{reason}");
-        }
-    }
-
-    let ctx = sup.prepare_attempt(task_id)?;
-    println!(
-        "开始第 {} 次尝试（基线 {}）…",
-        ctx.attempt_num,
-        short(&ctx.base_commit)
-    );
-    let outcome = sup.run_attempt(&ctx)?;
-
-    println!("结论       : {}", outcome.verdict.as_str());
-    println!("说明       : {}", outcome.verdict.detail());
-    println!("退出码     : {:?}", outcome.exit_code);
-    if let Some(snapshot) = &outcome.snapshot_commit {
-        println!("快照提交   : {}", short(snapshot));
-    }
-    println!("日志       : {}", outcome.log_path.display());
-
-    if outcome.verdict == crate::supervisor::Verdict::Passed {
-        println!("\n注意：L3（staging 独立验收）与晋升尚未实现，本候选还不能算完成。");
-    }
-    Ok(u8::from(outcome.verdict != crate::supervisor::Verdict::Passed))
-}
-
-/// 初始化：校验主工作区干净 → 建目录 → 建库 → 固定 accepted ref。
-///
-/// 护栏来自 M0.md §2：初始化时必须确认人类主工作区没有未提交修改
-/// （`.orgy/` 自身的变化不算），否则任务工作区会丢失人类的本地改动。
-fn init(cwd: &Path) -> Result<()> {
-    let repo = Repo::discover(cwd)?;
-    let root = repo.root().to_path_buf();
-
-    let dirty: Vec<String> = repo
-        .status_porcelain()?
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter(|line| !is_orgy_path(line))
-        .map(|line| line.to_string())
-        .collect();
-    if !dirty.is_empty() {
-        let preview: Vec<&str> = dirty.iter().take(5).map(|s| s.as_str()).collect();
-        return Err(Error::Config(format!(
-            "主工作区存在未提交修改，请先提交或暂存（共 {} 项）：\n{}",
-            dirty.len(),
-            preview.join("\n")
-        )));
-    }
-
-    std::fs::create_dir_all(root.join(".orgy").join("spec").join("tasks"))?;
-    std::fs::create_dir_all(root.join(".orgy").join("runtime"))?;
-
-    let db = Db::open(&db_path(&root))?;
-    drop(db);
-
-    if repo.has_head()? {
-        match repo.read_ref(ACCEPTED_REF)? {
-            Some(sha) => println!("refs/orgy/accepted 已存在：{sha}"),
-            None => {
-                let head = repo.head()?;
-                repo.update_ref(ACCEPTED_REF, &head)?;
-                println!("已创建 refs/orgy/accepted = {head}");
-            }
-        }
-    } else {
-        println!("仓库尚无任何提交；accepted ref 需在首次提交后再创建。");
-    }
-
-    println!("初始化完成：.orgy/spec/tasks 与 .orgy/runtime 已就绪。");
-    Ok(())
-}
-
-fn status(cwd: &Path) -> Result<()> {
-    let repo = Repo::discover(cwd)?;
-    let path = db_path(repo.root());
-    if !path.is_file() {
-        return Err(Error::Config(
-            "未找到 .orgy/runtime/state.db，请先运行 `orgy init`".into(),
-        ));
-    }
-    let db = Db::open(&path)?;
-    let rows = db.list_tasks()?;
-    if rows.is_empty() {
-        println!("尚无任务记录。");
-        return Ok(());
-    }
-    println!(
-        "{:<8} {:<16} {:<10} {:<10} accepted",
-        "task", "status", "spec", "plan"
-    );
-    for row in rows {
-        println!(
-            "{:<8} {:<16} {:<10} {:<10} {}",
-            row.task_id,
-            row.status,
-            short(&row.spec_digest),
-            short(&row.plan_digest),
-            row.accepted_commit.as_deref().map(short).unwrap_or("-")
-        );
-    }
-    Ok(())
-}
-
-fn short(s: &str) -> &str {
-    s.get(..8).unwrap_or(s)
-}
-
-/// `git status --porcelain` 的一行是否只涉及 `.orgy/`。
-fn is_orgy_path(line: &str) -> bool {
-    // 格式形如 " M .orgy/spec/x.yaml" 或 "?? .orgy/runtime/"
-    let path = line.get(3..).unwrap_or("").trim();
-    path.starts_with(".orgy/") || path == ".orgy"
 }

@@ -1,26 +1,6 @@
-//! ORGY 入口。M0 阶段目标：单任务端到端闭环（docs/milestones/M0.md）。
+//! orgy 命令行入口。
 
-// 骨架阶段：部分 API 面向 M0 后续步骤（步骤 2–7），暂未全部接入。
-#![allow(dead_code)]
-
-mod adapter;
 mod cli;
-mod collab;
-mod config;
-mod control;
-mod db;
-mod digest;
-mod error;
-mod git;
-mod handoff;
-mod harness;
-mod patch_guard;
-mod process;
-mod prompt;
-mod publish;
-mod runtime;
-mod sandbox;
-mod supervisor;
 
 use std::process::ExitCode;
 

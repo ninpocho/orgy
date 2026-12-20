@@ -6,16 +6,65 @@
 //!   翻译为可投递给 `SandboxDriver` 的 `SandboxExecRequest`，不泄漏 CLI 细节到 `yezelhlev`。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use serde_json::Value;
 use yezelhlev::common::v1::QuotaUsage;
 
-use crate::adapter::resolve_dsh_bin;
 use crate::error::{Error, Result};
 use crate::runtime::{HarnessAdapter, SandboxExecRequest};
+
+/// 解析 DeepSeek Harness (`dsh`) 的 JS 入口文件（供宿主机直接通过 `node <bin.js>` 启动，避开 Windows `.cmd`/`.ps1` shim）。
+pub fn resolve_dsh_bin() -> Result<PathBuf> {
+    if let Ok(explicit) = std::env::var("ORGY_DSH_BIN") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(Error::Config(format!(
+            "ORGY_DSH_BIN 指向的文件不存在：{}",
+            path.display()
+        )));
+    }
+
+    let candidates = [
+        std::env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("npm")
+                .join("node_modules")
+                .join("@deepseek-ai")
+                .join("dsh")
+                .join("lib")
+                .join("bin.js")
+        }),
+        std::env::var_os("USERPROFILE").map(|home| {
+            PathBuf::from(home)
+                .join("AppData")
+                .join("Roaming")
+                .join("npm")
+                .join("node_modules")
+                .join("@deepseek-ai")
+                .join("dsh")
+                .join("lib")
+                .join("bin.js")
+        }),
+        Some(PathBuf::from("/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js")),
+        Some(PathBuf::from("/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(Error::Config(
+        "找不到 DSH 的 JS 入口（@deepseek-ai/dsh/lib/bin.js）。\
+         请用 ORGY_DSH_BIN 指定绝对路径，或先 `npm i -g @deepseek-ai/dsh`。"
+            .into(),
+    ))
+}
 
 /// 解析后的抽象 Agent Profile（例如 `agy:helium`、`agy:neon:high`、`dsh:default`）。
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,17 +1,8 @@
-//! 子进程执行边界：Windows Job Object + 双管道排空（M0.md §6.1）。
+//! 跨平台子进程收容与输出采集：
 //!
-//! 本模块当前实现了两件事：
-//! 1. `Job`：kill-on-close 的作业对象封装，父进程退出时整棵进程树被回收；
-//! 2. `run_captured`：stdin 关闭 + stdout/stderr 双线程并发排空 + 超时连根强杀。
-//!
-//! 仍未实现（M0 步骤 3 的剩余部分）：用 `CreateProcessW` + `EXTENDED_STARTUPINFO_PRESENT` +
-//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 显式限定可继承句柄，并以 `CREATE_SUSPENDED`
-//! 启动后先入组再 `ResumeThread`。当前 `std::process::Command` 版本存在两个已知窗口：
-//!
-//! - 子进程可能在 `assign` 之前就派生出孙进程（入组前窗口）；
-//! - 句柄继承依赖进程级可继承性，多 Worker 并发时理论上可能互相继承管道写端。
-//!
-//! 这两点在 M1 引入并发之前必须替换为显式句柄白名单。
+//! 1. `Job`：Windows 使用 Job Object（kill-on-close），Unix 使用独立进程组（`process_group(0)` + `killpg(SIGKILL)`），
+//!    确保超时、外部取消或父进程退出时整棵子进程树被连根清理；
+//! 2. `run_captured` / `run_captured_with_cancel`：stdin 注入与关闭 + stdout/stderr 双线程并发排空 + 超时与取消信号响应。
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
