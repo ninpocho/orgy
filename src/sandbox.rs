@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::error::{Error, Result};
-use crate::process::{Job, run_captured};
+use crate::process::{Job, run_captured_with_cancel};
 use crate::runtime::{SandboxDriver, SandboxExecOutput, SandboxExecRequest, SandboxHandle};
 
 /// 绝不允许从宿主机泄漏进 Agent 执行环境的敏感环境变量前缀/精确名。
@@ -87,7 +87,8 @@ impl SandboxDriver for WorktreeSandboxDriver {
             .join(format!("{}-{}.log", handle.sandbox_id, uuid::Uuid::new_v4()));
         let job = Job::new()?;
         let stdin_bytes = req.stdin.as_deref().unwrap_or("").as_bytes();
-        let run = run_captured(cmd, &job, &log_file, req.timeout, stdin_bytes)?;
+        let run =
+            run_captured_with_cancel(cmd, &job, &log_file, req.timeout, stdin_bytes, req.cancel.as_ref())?;
         let combined = fs::read_to_string(&run.log_path).unwrap_or_default();
         let _ = fs::remove_file(&run.log_path);
 
@@ -97,6 +98,7 @@ impl SandboxDriver for WorktreeSandboxDriver {
             stderr: String::new(),
             wall_ms: started.elapsed().as_millis() as u64,
             timed_out: run.timed_out,
+            cancelled: run.cancelled,
         })
     }
 
@@ -259,10 +261,11 @@ impl SandboxDriver for DockerSandboxDriver {
         let log_file = self.config.log_root.join(format!("{container_name}.log"));
         let job = Job::new()?;
         let stdin_bytes = req.stdin.as_deref().unwrap_or("").as_bytes();
-        let run = run_captured(cmd, &job, &log_file, req.timeout, stdin_bytes)?;
+        let run =
+            run_captured_with_cancel(cmd, &job, &log_file, req.timeout, stdin_bytes, req.cancel.as_ref())?;
 
-        if run.timed_out {
-            // 确保宿主机侧立即强制回收超时容器
+        if run.timed_out || run.cancelled {
+            // 确保宿主机侧立即强制回收超时或被取消的容器
             let _ = Command::new("docker")
                 .args(["rm", "-f", &container_name])
                 .output();
@@ -277,6 +280,7 @@ impl SandboxDriver for DockerSandboxDriver {
             stderr: String::new(),
             wall_ms: started.elapsed().as_millis() as u64,
             timed_out: run.timed_out,
+            cancelled: run.cancelled,
         })
     }
 
@@ -318,6 +322,7 @@ mod tests {
             stdin: None,
             timeout: Duration::from_secs(30),
             allow_public_network: false,
+            cancel: None,
         };
         let args = driver.build_docker_run_args(&handle, "orgy-test", &req_offline);
         assert!(args.windows(2).any(|w| w == ["--network", "none"]));

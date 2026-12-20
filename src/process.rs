@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,10 @@ const READ_CHUNK: usize = 8 * 1024;
 
 #[derive(Debug)]
 pub struct RunOutcome {
-    /// 正常退出时的退出码；被超时强杀或异常终止时为 `None`。
+    /// 正常退出时的退出码；被超时/取消强杀或异常终止时为 `None`。
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub log_path: PathBuf,
 }
 
@@ -83,6 +85,9 @@ impl Job {
         Ok(Self { handle })
     }
 
+    /// 在 `spawn()` 前对 `Command` 应用平台隔离属性（Windows 无需额外设置）。
+    pub fn prepare_command(&self, _cmd: &mut Command) {}
+
     /// 把已创建的子进程放入作业。
     ///
     /// 注意：若当前进程本身已在某个作业中（例如某些终端），Windows 8+ 允许作业嵌套，
@@ -130,46 +135,80 @@ impl Drop for Job {
     }
 }
 
-#[cfg(not(windows))]
-pub struct Job;
+#[cfg(unix)]
+pub struct Job {
+    pgid: std::sync::atomic::AtomicI32,
+}
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 impl Job {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self {
+            pgid: std::sync::atomic::AtomicI32::new(0),
+        })
     }
 
-    pub fn assign(&self, _child: &Child) -> Result<()> {
-        Err(Error::NotImplemented(
-            "非 Windows 平台的进程收容边界（M0 只实现 Windows）",
-        ))
+    /// 把子进程放入独立进程组（pgid = 子进程 pid），确保强杀时连同所有孙进程一并回收。
+    pub fn prepare_command(&self, cmd: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    pub fn assign(&self, child: &Child) -> Result<()> {
+        let pid = i32::try_from(child.id())
+            .map_err(|_| Error::Other(format!("子进程 PID 超出 i32 范围: {}", child.id())))?;
+        self.pgid.store(pid, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn terminate(&self, _exit_code: u32) -> Result<()> {
-        Err(Error::NotImplemented(
-            "非 Windows 平台的进程收容边界（M0 只实现 Windows）",
-        ))
+        let pgid = self.pgid.load(Ordering::SeqCst);
+        if pgid > 0 {
+            // SAFETY: pgid 是当前 Job 创建的独立进程组 ID；ESRCH 表示进程组已退出。
+            let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(Error::Other(format!("killpg({pgid}, SIGKILL) 失败：{err}")));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// 启动子进程、注入提示词、并发排空双管道、按超时回收整棵进程树。
-///
-/// `stdin_data` 是喂给 CLI 的提示词：长提示词必须走标准输入，
-/// 既避开 Windows 命令行长度上限，也不会出现在进程列表里。
-/// 写完后写端立即关闭，CLI 读到 EOF 即知输入结束。
-///
-/// 返回后保证：日志文件已落盘、子进程已被回收、作业内进程已被终止或自然退出。
+#[cfg(unix)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = self.terminate(1);
+    }
+}
+
+/// 启动子进程、注入提示词、并发排空双管道、按超时或外部取消信号回收整棵进程树。
 pub fn run_captured(
-    mut cmd: Command,
+    cmd: Command,
     job: &Job,
     log_path: &Path,
     timeout: Duration,
     stdin_data: &[u8],
 ) -> Result<RunOutcome> {
+    run_captured_with_cancel(cmd, job, log_path, timeout, stdin_data, None)
+}
+
+/// 支持中途取消标志（`cancel`）的受控进程树执行。
+pub fn run_captured_with_cancel(
+    mut cmd: Command,
+    job: &Job,
+    log_path: &Path,
+    timeout: Duration,
+    stdin_data: &[u8],
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<RunOutcome> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
+    job.prepare_command(&mut cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -190,13 +229,11 @@ pub fn run_captured(
     let sink = Arc::new(Mutex::new(BufWriter::new(File::create(log_path)?)));
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
 
     std::thread::scope(|scope| {
-        // 提示词可能超过管道缓冲区（约 64KB），必须单独一个线程写入，
-        // 否则主线程会在写入时阻塞，连超时判断都做不到。
         if let Some(mut pipe) = stdin {
             scope.spawn(move || {
-                // 写失败（例如子进程提前退出）不是错误：写端随作用域结束关闭即可。
                 let _ = pipe.write_all(stdin_data);
                 let _ = pipe.flush();
             });
@@ -211,8 +248,13 @@ pub fn run_captured(
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        let _ = job.terminate(1);
+                        let _ = child.wait();
+                        cancelled = true;
+                        break;
+                    }
                     if Instant::now() >= deadline {
-                        // 连根强杀整棵进程树；随后必须 wait 以免留下僵尸句柄。
                         let _ = job.terminate(1);
                         let _ = child.wait();
                         timed_out = true;
@@ -223,8 +265,6 @@ pub fn run_captured(
                 Err(e) => {
                     let _ = job.terminate(1);
                     let _ = child.wait();
-                    timed_out = false;
-                    // 记录错误后继续向下，保证线程收敛。
                     eprintln!("等待子进程失败：{e}");
                     break;
                 }
@@ -236,7 +276,7 @@ pub fn run_captured(
         let _ = guard.flush();
     }
 
-    let exit_code = if timed_out {
+    let exit_code = if timed_out || cancelled {
         None
     } else {
         Some(child.try_wait().ok().flatten().and_then(|s| s.code()).unwrap_or(-1))
@@ -245,6 +285,7 @@ pub fn run_captured(
     Ok(RunOutcome {
         exit_code,
         timed_out,
+        cancelled,
         log_path: log_path.to_path_buf(),
     })
 }
@@ -374,6 +415,38 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "强杀后应立即返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn 外部取消信号可立即强杀运行中进程树() {
+        let job = Job::new().unwrap();
+        let log = case_dir("cancel").join("cancel.log");
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "ping -n 30 127.0.0.1 > nul"]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let outcome = run_captured_with_cancel(
+            cmd,
+            &job,
+            &log,
+            Duration::from_secs(20),
+            b"",
+            Some(&cancel),
+        )
+        .unwrap();
+        assert!(outcome.cancelled, "应判定为外部取消");
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.exit_code, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "取消后应立即返回，实际耗时 {:?}",
             started.elapsed()
         );
     }

@@ -21,8 +21,13 @@ sha2 = "0.11.1"
 thiserror = "2.0.21"
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 uuid = { version = "1.16", features = ["v4"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
 yezelhlev = { path = "../yezelhlev/generated/rust" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # D8050 规避：本机环境在 workspace 内编译 SQLite C 源码时，cl.exe 带 -Z7
 # 会因"无法写入调试记录"而失败；关闭该包的调试信息即可（我们不会调试 SQLite）。

@@ -47,7 +47,8 @@ pub enum Command {
         /// 稳定节点标识（例如 local-win-01、oracle-exec-01）
         #[arg(long, env = "ORGY_NODE_ID", default_value = "local-win-01")]
         node_id: String,
-        /// 逗号分隔的能力标签（例如 sandbox.worktree,harness.dsh,harness.agy）
+        /// 逗号分隔的能力标签（例如 sandbox.worktree,harness.dsh,harness.agy；
+        /// 如本节点持有 Git 写凭据并承担审批后分支推送，请显式追加 git.publish）
         #[arg(
             long,
             env = "ORGY_CAPABILITIES",

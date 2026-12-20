@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::error::Result;
@@ -30,6 +32,7 @@ pub struct SandboxExecRequest {
     pub stdin: Option<String>,
     pub timeout: Duration,
     pub allow_public_network: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +42,7 @@ pub struct SandboxExecOutput {
     pub stderr: String,
     pub wall_ms: u64,
     pub timed_out: bool,
+    pub cancelled: bool,
 }
 
 /// 沙箱驱动抽象（Docker 容器 / 本地 Worktree 隔离）。

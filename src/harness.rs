@@ -123,6 +123,7 @@ impl DshAdapter {
             stdin: Some(spec.prompt.clone()),
             timeout: spec.timeout,
             allow_public_network: true,
+            cancel: None,
         })
     }
 }
@@ -202,6 +203,7 @@ impl AgyAdapter {
             stdin: None,
             timeout: spec.timeout,
             allow_public_network: true,
+            cancel: None,
         })
     }
 
