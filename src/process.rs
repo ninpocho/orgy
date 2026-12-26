@@ -1,22 +1,26 @@
 //! 跨平台子进程收容与输出采集：
 //!
-//! 1. `Job`：Windows 使用 Job Object（kill-on-close），Unix 使用独立进程组（`process_group(0)` + `killpg(SIGKILL)`），
-//!    确保超时、外部取消或父进程退出时整棵子进程树被连根清理；
-//! 2. `run_captured` / `run_captured_with_cancel`：stdin 注入与关闭 + stdout/stderr 双线程并发排空 + 超时与取消信号响应。
+//! 1. `Job`：Windows 使用 Job Object（kill-on-close），Unix 使用独立进程组
+//!    （`process_group(0)` + `killpg(SIGKILL)`），确保超时、外部取消或父进程退出时
+//!    整棵子进程树被连根清理；
+//! 2. `run_captured` / `run_captured_with_options`：stdin 注入与关闭 +
+//!    stdout/stderr 独立双线程并发排空 + 可选实时行级流回调 + 超时与取消信号响应。
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::runtime::OutputLineCallback;
 
-/// 单个 Attempt 的日志上限；超出后停止写入但继续排空管道。
+/// 单个通道（stdout 或 stderr）的落盘上限；超出后停止写盘但继续排空管道，防止子进程阻塞。
 const LOG_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const READ_CHUNK: usize = 8 * 1024;
+const MAX_CALLBACK_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct RunOutcome {
@@ -24,7 +28,15 @@ pub struct RunOutcome {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub cancelled: bool,
-    pub log_path: PathBuf,
+    pub stdout_path: PathBuf,
+    pub stderr_path: PathBuf,
+}
+
+#[derive(Default, Clone)]
+pub struct CaptureOptions {
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub on_stdout_line: Option<OutputLineCallback>,
+    pub on_stderr_line: Option<OutputLineCallback>,
 }
 
 /// Windows 作业对象。`Drop` 时关闭句柄，进而触发 kill-on-close。
@@ -41,8 +53,9 @@ impl Job {
     pub fn new() -> Result<Self> {
         use std::mem::size_of;
         use windows_sys::Win32::System::JobObjects::{
-            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         };
 
         // SAFETY: 传入空属性与空名字，返回的句柄由本结构体独占并负责关闭。
@@ -80,9 +93,6 @@ impl Job {
     pub fn prepare_command(&self, _cmd: &mut Command) {}
 
     /// 把已创建的子进程放入作业。
-    ///
-    /// 注意：若当前进程本身已在某个作业中（例如某些终端），Windows 8+ 允许作业嵌套，
-    /// 但更早的系统会返回 `ERROR_ACCESS_DENIED`。
     pub fn assign(&self, child: &Child) -> Result<()> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
@@ -160,7 +170,9 @@ impl Job {
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(Error::Other(format!("killpg({pgid}, SIGKILL) 失败：{err}")));
+                    return Err(Error::Other(format!(
+                        "killpg({pgid}, SIGKILL) 失败：{err}"
+                    )));
                 }
             }
         }
@@ -175,39 +187,58 @@ impl Drop for Job {
     }
 }
 
-/// 启动子进程、注入提示词、并发排空双管道、按超时或外部取消信号回收整棵进程树。
+/// 启动子进程、注入 stdin、独立并发排空 stdout/stderr、按超时回收整棵进程树。
 pub fn run_captured(
     cmd: Command,
     job: &Job,
-    log_path: &Path,
+    log_prefix: &Path,
     timeout: Duration,
     stdin_data: &[u8],
 ) -> Result<RunOutcome> {
-    run_captured_with_cancel(cmd, job, log_path, timeout, stdin_data, None)
+    run_captured_with_options(
+        cmd,
+        job,
+        log_prefix,
+        timeout,
+        stdin_data,
+        &CaptureOptions::default(),
+    )
 }
 
-/// 支持中途取消标志（`cancel`）的受控进程树执行。
-pub fn run_captured_with_cancel(
+/// 支持外部取消与实时行级流式回调的受控进程树执行。
+///
+/// `log_prefix` 对应的落盘文件为 `<log_prefix>.stdout.log` 与 `<log_prefix>.stderr.log`。
+pub fn run_captured_with_options(
     mut cmd: Command,
     job: &Job,
-    log_path: &Path,
+    log_prefix: &Path,
     timeout: Duration,
     stdin_data: &[u8],
-    cancel: Option<&Arc<AtomicBool>>,
+    options: &CaptureOptions,
 ) -> Result<RunOutcome> {
-    if let Some(parent) = log_path.parent() {
+    if let Some(parent) = log_prefix.parent() {
         std::fs::create_dir_all(parent)?;
     }
+
+    let stdout_path = append_suffix(log_prefix, ".stdout.log");
+    let stderr_path = append_suffix(log_prefix, ".stderr.log");
 
     job.prepare_command(&mut cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    job.assign(&child)?;
+    if let Err(err) = job.assign(&child) {
+        // 极短命子进程可能在 spawn 后瞬间退出导致 Windows AssignProcessToJobObject 失败；
+        // 若子进程已退出则继续收集输出，否则向上报错并杀掉进程。
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    }
 
     let stdin = child.stdin.take();
-
     let stdout = child
         .stdout
         .take()
@@ -217,7 +248,9 @@ pub fn run_captured_with_cancel(
         .take()
         .ok_or_else(|| Error::Other("未能取得子进程 stderr".into()))?;
 
-    let sink = Arc::new(Mutex::new(BufWriter::new(File::create(log_path)?)));
+    let out_file = File::create(&stdout_path)?;
+    let err_file = File::create(&stderr_path)?;
+
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let mut cancelled = false;
@@ -225,21 +258,28 @@ pub fn run_captured_with_cancel(
     std::thread::scope(|scope| {
         if let Some(mut pipe) = stdin {
             scope.spawn(move || {
-                let _ = pipe.write_all(stdin_data);
-                let _ = pipe.flush();
+                if !stdin_data.is_empty() {
+                    let _ = pipe.write_all(stdin_data);
+                    let _ = pipe.flush();
+                }
+                // drop pipe -> 立即关闭 stdin EOF，触发依赖 EOF 结束的 CLI（dsh / agy stream-json）
             });
         }
 
-        let out_sink = Arc::clone(&sink);
-        let err_sink = Arc::clone(&sink);
-        scope.spawn(move || drain(stdout, out_sink));
-        scope.spawn(move || drain(stderr, err_sink));
+        let on_out = options.on_stdout_line.clone();
+        let on_err = options.on_stderr_line.clone();
+        scope.spawn(move || drain_stream(stdout, out_file, on_out.as_ref()));
+        scope.spawn(move || drain_stream(stderr, err_file, on_err.as_ref()));
 
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
-                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    if options
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
                         let _ = job.terminate(1);
                         let _ = child.wait();
                         cancelled = true;
@@ -263,52 +303,78 @@ pub fn run_captured_with_cancel(
         }
     });
 
-    if let Ok(mut guard) = sink.lock() {
-        let _ = guard.flush();
-    }
-
     let exit_code = if timed_out || cancelled {
         None
     } else {
-        Some(child.try_wait().ok().flatten().and_then(|s| s.code()).unwrap_or(-1))
+        Some(
+            child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|s| s.code())
+                .unwrap_or(-1),
+        )
     };
 
     Ok(RunOutcome {
         exit_code,
         timed_out,
         cancelled,
-        log_path: log_path.to_path_buf(),
+        stdout_path,
+        stderr_path,
     })
 }
 
-/// 持续读取管道直到 EOF。
-///
-/// 三条纪律：
-/// 1. 达到日志上限后**停止写盘但继续读取**——管道写满会让子进程阻塞甚至 BrokenPipe；
-/// 2. 写盘失败同样只停止记录，不退出循环；
-/// 3. 不在这里逐块 `flush()`：`BufWriter` 的缓冲正是为减少系统调用而存在，
-///    统一由调用方在末尾刷新一次。
-fn drain(mut reader: impl Read, sink: Arc<Mutex<BufWriter<File>>>) {
+fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut s = base.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// 持续读取单一管道直到 EOF，写入独立日志文件并按行触发可选回调。
+fn drain_stream(mut reader: impl Read, file: File, on_line: Option<&OutputLineCallback>) {
+    let mut writer = BufWriter::new(file);
     let mut buf = [0u8; READ_CHUNK];
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut written: u64 = 0;
+
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let chunk = &buf[..n];
                 if written < LOG_LIMIT_BYTES {
-                    let stored = match sink.lock() {
-                        Ok(mut guard) => guard.write_all(&buf[..n]).is_ok(),
-                        Err(_) => false,
-                    };
-                    if stored {
+                    if writer.write_all(chunk).is_ok() {
                         written += n as u64;
                     } else {
-                        // 磁盘满或锁中毒：标记为已满，后续只排空不落盘。
                         written = LOG_LIMIT_BYTES;
                     }
                 }
+                if let Some(cb) = on_line {
+                    emit_lines(chunk, &mut line_buf, cb);
+                }
             }
             Err(_) => break,
+        }
+    }
+
+    if let Some(cb) = on_line
+        && !line_buf.is_empty()
+    {
+        let line = String::from_utf8_lossy(&line_buf);
+        cb(line.trim_end_matches('\r'));
+    }
+    let _ = writer.flush();
+}
+
+fn emit_lines(chunk: &[u8], pending: &mut Vec<u8>, cb: &OutputLineCallback) {
+    for &b in chunk {
+        if b == b'\n' {
+            let line = String::from_utf8_lossy(pending);
+            cb(line.trim_end_matches('\r'));
+            pending.clear();
+        } else if pending.len() < MAX_CALLBACK_LINE_BYTES {
+            pending.push(b);
         }
     }
 }
@@ -316,52 +382,88 @@ fn drain(mut reader: impl Read, sink: Arc<Mutex<BufWriter<File>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn echo_cmd(text: &str) -> Command {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "echo", text]);
-        cmd
+    fn shell_cmd(win_cmd: &str, unix_cmd: &str) -> Command {
+        if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", win_cmd]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", unix_cmd]);
+            cmd
+        }
     }
 
-    /// 每个测试用独立目录：并行执行时共享同一路径的 `create_dir_all`
-    /// 在 Windows 上会竞争失败（ERROR_ACCESS_DENIED）。
-    ///
-    /// 目录放在 `target/test-tmp` 而不是系统临时目录：单元测试拿不到
-    /// `CARGO_TARGET_TMPDIR`，且部分受限环境下对系统临时目录的写入会被拒绝。
-    fn case_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    fn case_dir(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("test-tmp")
-            .join(name);
+            .join(format!("proc-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn 正常退出并采集日志() {
+    fn 正常退出并独立采集stdout与stderr且触发行回调() {
         let job = Job::new().unwrap();
-        let log = case_dir("ok").join("echo.log");
-        let outcome = run_captured(
-            echo_cmd("hello-orgy"),
-            &job,
-            &log,
-            Duration::from_secs(10),
-            b"",
-        )
-        .unwrap();
+        let dir = case_dir("ok");
+        let log = dir.join("echo");
+        let seen_out = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_err = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let out_c = Arc::clone(&seen_out);
+        let err_c = Arc::clone(&seen_err);
+        let opts = CaptureOptions {
+            cancel: None,
+            on_stdout_line: Some(Arc::new(move |line| {
+                out_c.lock().unwrap().push(line.to_string());
+            })),
+            on_stderr_line: Some(Arc::new(move |line| {
+                err_c.lock().unwrap().push(line.to_string());
+            })),
+        };
+
+        let cmd = shell_cmd(
+            "echo hello-stdout & echo hello-stderr 1>&2",
+            "echo hello-stdout; echo hello-stderr >&2",
+        );
+        let outcome =
+            run_captured_with_options(cmd, &job, &log, Duration::from_secs(10), b"", &opts)
+                .unwrap();
+
         assert!(!outcome.timed_out);
         assert_eq!(outcome.exit_code, Some(0));
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains("hello-orgy"), "日志内容：{text}");
+
+        let out_text = std::fs::read_to_string(&outcome.stdout_path).unwrap();
+        let err_text = std::fs::read_to_string(&outcome.stderr_path).unwrap();
+        assert!(out_text.contains("hello-stdout"), "stdout: {out_text}");
+        assert!(!out_text.contains("hello-stderr"), "stdout 不应混入 stderr");
+        assert!(err_text.contains("hello-stderr"), "stderr: {err_text}");
+        assert!(
+            seen_out
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("hello-stdout"))
+        );
+        assert!(
+            seen_err
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("hello-stderr"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn 提示词经_stdin_注入() {
         let job = Job::new().unwrap();
-        let log = case_dir("stdin").join("stdin.log");
-        let mut cmd = Command::new("cmd");
-        // `more` 把 stdin 原样转发到 stdout，用来验证提示词确实走管道入。
-        cmd.args(["/c", "more"]);
+        let dir = case_dir("stdin");
+        let log = dir.join("stdin");
+        let cmd = shell_cmd("more", "cat");
         let prompt = "PROMPT-LINE-1\nPROMPT-LINE-2\n";
         let outcome = run_captured(
             cmd,
@@ -372,35 +474,37 @@ mod tests {
         )
         .unwrap();
         assert!(!outcome.timed_out);
-        let text = std::fs::read_to_string(&log).unwrap();
+        let text = std::fs::read_to_string(&outcome.stdout_path).unwrap();
         assert!(
             text.contains("PROMPT-LINE-1") && text.contains("PROMPT-LINE-2"),
-            "日志内容：{text}"
+            "stdout 内容：{text}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn 非零退出码被保留() {
         let job = Job::new().unwrap();
-        let log = case_dir("exit3").join("exit3.log");
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "exit", "3"]);
-        let outcome =
-            run_captured(cmd, &job, &log, Duration::from_secs(10), b"").unwrap();
+        let dir = case_dir("exit3");
+        let log = dir.join("exit3");
+        let cmd = shell_cmd("exit 3", "exit 3");
+        let outcome = run_captured(cmd, &job, &log, Duration::from_secs(10), b"").unwrap();
         assert!(!outcome.timed_out);
         assert_eq!(outcome.exit_code, Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn 超时会强杀整棵进程树() {
         let job = Job::new().unwrap();
-        let log = case_dir("timeout").join("timeout.log");
-        let mut cmd = Command::new("cmd");
-        // 父进程 + 孙进程同时存活，用于验证作业回收。
-        cmd.args(["/c", "ping -n 30 127.0.0.1 > nul & ping -n 30 127.0.0.1 > nul"]);
+        let dir = case_dir("timeout");
+        let log = dir.join("timeout");
+        let cmd = shell_cmd(
+            "ping -n 30 127.0.0.1 > nul & ping -n 30 127.0.0.1 > nul",
+            "sleep 30 & sleep 30 & wait",
+        );
         let started = Instant::now();
-        let outcome =
-            run_captured(cmd, &job, &log, Duration::from_secs(1), b"").unwrap();
+        let outcome = run_captured(cmd, &job, &log, Duration::from_secs(1), b"").unwrap();
         assert!(outcome.timed_out, "应判定为超时");
         assert_eq!(outcome.exit_code, None);
         assert!(
@@ -408,14 +512,15 @@ mod tests {
             "强杀后应立即返回，实际耗时 {:?}",
             started.elapsed()
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn 外部取消信号可立即强杀运行中进程树() {
         let job = Job::new().unwrap();
-        let log = case_dir("cancel").join("cancel.log");
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "ping -n 30 127.0.0.1 > nul"]);
+        let dir = case_dir("cancel");
+        let log = dir.join("cancel");
+        let cmd = shell_cmd("ping -n 30 127.0.0.1 > nul", "sleep 30");
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_trigger = Arc::clone(&cancel);
         std::thread::spawn(move || {
@@ -423,15 +528,13 @@ mod tests {
             cancel_trigger.store(true, Ordering::SeqCst);
         });
         let started = Instant::now();
-        let outcome = run_captured_with_cancel(
-            cmd,
-            &job,
-            &log,
-            Duration::from_secs(20),
-            b"",
-            Some(&cancel),
-        )
-        .unwrap();
+        let opts = CaptureOptions {
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        let outcome =
+            run_captured_with_options(cmd, &job, &log, Duration::from_secs(20), b"", &opts)
+                .unwrap();
         assert!(outcome.cancelled, "应判定为外部取消");
         assert!(!outcome.timed_out);
         assert_eq!(outcome.exit_code, None);
@@ -440,5 +543,6 @@ mod tests {
             "取消后应立即返回，实际耗时 {:?}",
             started.elapsed()
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

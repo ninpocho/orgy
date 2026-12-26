@@ -1,13 +1,17 @@
-//! Phase 1 出站控制面执行循环（`orgy agent`）：
+//! 出站控制面执行循环（`orgy agent`）：
 //! 主动通过 HTTP/2 ConnectRPC 连接 `ordo`，绝不监听任何入站端口。
 //!
+//! 本模块是 `orgy` 内部唯一依赖 `yezelhlev` Protobuf 契约的边界适配层，负责将外部契约类型
+//! 映射为内部领域结构（`CollabSpec`、`PublishSpec`、`QuotaReading`）。
+//!
 //! 关键工程保证：
-//! - **真并发执行**：按 `max_concurrency` 在 `JoinSet` 中并发运行多条租约；
+//! - **真并发执行 + 零槽位泄漏**：按 `max_concurrency` 在 `JoinSet` 中并发运行多条租约，
+//!   通过 RAII 守卫保证任何提前返回/异常都能释放槽位并中止后台续租协程；
 //! - **后台自动续租与秒级取消**：每条租约独立起后台 `RenewLease` 协程（每 `ttl/3` 续租一次），
 //!   收到 `should_abort` 或心跳取消信号立即置位 `cancel_flag` 强杀进程树/容器；
-//! - **真实时事件流**：执行进度通过 `mpsc` 通道实时异步调用 `EmitMandateEvent`，前端 SSE 秒级可见；
+//! - **真实时事件流**：执行进度通过 `mpsc` 通道实时异步调用 `EmitMandateEvent`；
 //! - **订阅额度遥测**：使用 `agy` 执行时结算同步采集 `agy usage --json` 上报 OCO 预算；
-//! - **Push-only 发布语义**：`CodePublishSpec` 默认仅推送 `agent/<id>` 分支，零自动开 PR 外部依赖。
+//! - **Push-only 发布语义**：`CodePublishSpec` 默认仅推送目标分支，不自动开 PR。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -23,7 +27,7 @@ use connectrpc::Protocol;
 use connectrpc::client::{ClientBody, ClientConfig, ClientTransport, Http2Connection};
 use http::{HeaderValue, header};
 use sha2::{Digest, Sha256};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use yezelhlev::common::v1::{
     ArtifactKind, ArtifactRef, BudgetUsage, ContentFingerprint, HashAlgorithm, QuotaUsage,
     TrustLevel,
@@ -32,17 +36,20 @@ use yezelhlev::connect::ordo::orgy::v1::{
     MandateLeaseServiceClient, RunnerServiceClient, SpoolServiceClient,
 };
 use yezelhlev::ordo::orgy::v1::{
-    AcknowledgeSpoolIngestRequest, CompleteMandateLeaseRequest, DownloadSpoolBlobRequest,
-    EmitMandateEventRequest, HeartbeatRequest, LeasedMandate, MandateEventKind, MandateOutcome,
-    PullMandateLeaseRequest, RegisterRunnerRequest, RenewLeaseRequest, RunnerProfile, SpoolPurpose,
-    SpoolUploadHeader, UploadSpoolBlobRequest, download_spool_blob_response, mandate,
-    upload_spool_blob_request,
+    AcknowledgeSpoolIngestRequest, CodePublishSpec, CodeTaskSpec, CompleteMandateLeaseRequest,
+    DownloadSpoolBlobRequest, EmitMandateEventRequest, HeartbeatRequest, LeasedMandate,
+    MandateEventKind, MandateOutcome, PullMandateLeaseRequest, RegisterRunnerRequest,
+    RenewLeaseRequest, RunnerProfile, SpoolPurpose, SpoolUploadHeader, UploadSpoolBlobRequest,
+    download_spool_blob_response, mandate, upload_spool_blob_request,
 };
 
-use crate::collab::{SandboxRoleRunner, execute_code_task_collab};
+use crate::collab::{
+    CollabSpec, CollabTimeouts, RoleAssignmentSpec, SandboxRoleRunner, execute_code_task_collab,
+};
 use crate::error::{Error, Result};
 use crate::harness::HarnessRegistry;
-use crate::publish::execute_code_publish;
+use crate::publish::{PublishSpec, execute_code_publish};
+use crate::runtime::QuotaReading;
 use crate::sandbox::{DockerSandboxConfig, DockerSandboxDriver, WorktreeSandboxDriver};
 
 /// 在每个出站 HTTP/2 ConnectRPC 请求中注入 Bearer Token。
@@ -87,12 +94,15 @@ pub struct AgentConfig {
     pub ordo_url: String,
     pub token: String,
     pub node_id: String,
-    pub profile: RunnerProfile,
     pub capabilities: Vec<String>,
     pub max_concurrency: u32,
     pub lease_ttl_seconds: u32,
+    pub per_turn_timeout_secs: u64,
     pub sandbox_mode: String,
     pub docker_image: String,
+    pub docker_cache_mounts: Vec<(PathBuf, String)>,
+    pub verify_allow_network: bool,
+    pub allow_binary_patch: bool,
     pub work_root: PathBuf,
     pub dry_run: bool,
     pub once: bool,
@@ -116,12 +126,90 @@ pub fn build_register_request(
     }
 }
 
+fn code_task_to_collab_spec(spec: &CodeTaskSpec, cfg: &AgentConfig) -> CollabSpec {
+    CollabSpec {
+        repo_url: spec.repo_url.clone(),
+        base_ref: spec.base_ref.clone(),
+        goal_summary: spec.goal_summary.clone(),
+        role_assignments: spec
+            .role_assignments
+            .iter()
+            .map(|r| RoleAssignmentSpec {
+                role: r.role.clone(),
+                agent_profile: r.agent_profile.clone(),
+            })
+            .collect(),
+        max_rounds: spec.max_rounds.unwrap_or(3),
+        verification_commands: spec.verification_commands.clone(),
+        allow_binary_patch: cfg.allow_binary_patch,
+        verify_allow_network: cfg.verify_allow_network,
+    }
+}
+
+fn code_publish_to_publish_spec(spec: &CodePublishSpec, cfg: &AgentConfig) -> Result<PublishSpec> {
+    let expected_fp = spec
+        .expected_patch_fingerprint
+        .as_option()
+        .ok_or_else(|| Error::Config("CodePublishSpec 缺少 expected_patch_fingerprint".into()))?;
+    Ok(PublishSpec {
+        repo_url: spec.repo_url.clone(),
+        base_ref: spec.base_ref.clone(),
+        target_branch: spec.target_branch.clone(),
+        expected_patch_sha256: expected_fp.value.clone(),
+        commit_title: spec.pr_title.clone(),
+        commit_body: spec.pr_body.clone(),
+        allow_binary_patch: cfg.allow_binary_patch,
+    })
+}
+
+fn quota_reading_to_proto(q: QuotaReading) -> QuotaUsage {
+    QuotaUsage {
+        provider: q.provider,
+        unit: q.unit,
+        consumed: q.consumed,
+        remaining_percent: q.remaining_percent,
+        window_label: q.window_label,
+        ..Default::default()
+    }
+}
+
 fn now_ts() -> Timestamp {
     let now = Utc::now();
     Timestamp {
         seconds: now.timestamp(),
         nanos: now.timestamp_subsec_nanos() as i32,
         ..Default::default()
+    }
+}
+
+/// RAII 租约槽位守卫：无论执行成功、失败或 `?` 提前退出，确保释放并发槽位与取消集合。
+struct LeaseActiveGuard {
+    lease_id: String,
+    active_leases: Arc<Mutex<HashSet<String>>>,
+    cancelled_leases: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for LeaseActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.active_leases.lock() {
+            set.remove(&self.lease_id);
+        }
+        if let Ok(mut set) = self.cancelled_leases.lock() {
+            set.remove(&self.lease_id);
+        }
+    }
+}
+
+/// RAII 续租协程守卫：确保后台 `RenewLease` 协程在任何退出路径都会被立即中止。
+struct RenewTaskGuard {
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for RenewTaskGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.handle.abort();
     }
 }
 
@@ -140,6 +228,7 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
         .parse()
         .map_err(|e| Error::Config(format!("无效的 ordo_url '{}': {e}", cfg.ordo_url)))?;
 
+    // 注：TLS 与断线自动重连按阶段评审暂缓，当前保持明文 HTTP/2（h2c）。
     let h2 = Http2Connection::connect_plaintext(uri.clone())
         .await
         .map_err(|e| Error::Config(format!("无法连接 ordo ({}): {e}", cfg.ordo_url)))?
@@ -157,7 +246,7 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
         .register_runner(build_register_request(
             cfg.node_id.clone(),
             boot_id.clone(),
-            cfg.profile,
+            RunnerProfile::Full,
             cfg.capabilities.clone(),
             cfg.max_concurrency,
         ))
@@ -306,9 +395,10 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
 }
 
 /// 并发执行单个租约：
+/// - RAII 守卫确保任何提前返回都释放并发槽位并中止后台续租；
 /// - 独立后台 `RenewLease` 协程周期续租（每 `ttl/3`），收到中止信号立刻拉起 `cancel_flag`；
 /// - 独立 `mpsc` 实时事件转发协程，每条进度立刻调 `EmitMandateEvent` 供前端 SSE 直播；
-/// - 结算时上报实际 `wall_ms` 与（若使用 `agy`）`agy usage --json` 订阅额度遥测。
+/// - 结算时上报实际 `wall_ms` 与（若使用 `agy`）订阅额度遥测。
 async fn execute_leased_mandate<T>(
     cfg: &AgentConfig,
     boot_id: &str,
@@ -324,9 +414,15 @@ where
     <T::ResponseBody as connectrpc::http_body::Body>::Error:
         Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let lease_id = leased.lease_id.clone();
+    let _lease_guard = LeaseActiveGuard {
+        lease_id: lease_id.clone(),
+        active_leases: Arc::clone(active_leases),
+        cancelled_leases: Arc::clone(cancelled_leases),
+    };
+
     let node_id = cfg.node_id.as_str();
     let started = Instant::now();
-    let lease_id = leased.lease_id.clone();
     let mandate = leased
         .mandate
         .as_option()
@@ -335,7 +431,7 @@ where
 
     println!("[orgy] 领单成功: mandate_id={mandate_id}, lease_id={lease_id}");
 
-    // 1. 后台周期续租 & 取消监控协程（防长任务租约过期 + 秒级取消响应）
+    // 1. 后台周期续租 & 取消监控协程（由 RAII 守卫托底回收）
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let renew_done = Arc::new(AtomicBool::new(false));
     let renew_handle = {
@@ -384,8 +480,12 @@ where
             }
         })
     };
+    let renew_guard = RenewTaskGuard {
+        done: Arc::clone(&renew_done),
+        handle: renew_handle,
+    };
 
-    // 2. 实时事件转发通道（on_progress -> mpsc -> EmitMandateEvent，零延迟 SSE 直播）
+    // 2. 实时事件转发通道（on_progress -> mpsc -> EmitMandateEvent）
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let ev_forwarder = {
         let e_cli = lease_client.clone();
@@ -455,8 +555,8 @@ where
                 )
             }
             Some(mandate::Spec::CodeTask(spec)) => {
-                let spec_owned = (**spec).clone();
-                let uses_agy = spec_owned
+                let collab_spec = code_task_to_collab_spec(spec, cfg);
+                let uses_agy = collab_spec
                     .role_assignments
                     .iter()
                     .any(|r| r.agent_profile.to_ascii_lowercase().starts_with("agy"));
@@ -464,14 +564,22 @@ where
                 let work_root = cfg.work_root.clone();
                 let sandbox_mode = cfg.sandbox_mode.clone();
                 let docker_image = cfg.docker_image.clone();
-                let per_turn_timeout = Duration::from_secs(
+                let docker_cache_mounts = cfg.docker_cache_mounts.clone();
+
+                // 区分整单总预算（max_wall_seconds）与单轮超时上限
+                let total_timeout = Duration::from_secs(
                     mandate
                         .budget_cap
                         .as_option()
                         .map(|b| b.max_wall_seconds as u64)
-                        .unwrap_or(300)
-                        .clamp(30, 1800),
+                        .unwrap_or(900)
+                        .clamp(60, 7200),
                 );
+                let per_turn_timeout =
+                    Duration::from_secs(cfg.per_turn_timeout_secs.clamp(30, 1800))
+                        .min(total_timeout);
+                let timeouts = CollabTimeouts::new(per_turn_timeout, total_timeout);
+
                 let live_ev_tx = ev_tx.clone();
                 let worker_cancel = Arc::clone(&cancel_flag);
 
@@ -482,6 +590,7 @@ where
                     let res = if sandbox_mode.eq_ignore_ascii_case("docker") {
                         let driver = DockerSandboxDriver::new(DockerSandboxConfig {
                             image: docker_image,
+                            cache_mounts: docker_cache_mounts,
                             log_root,
                             ..Default::default()
                         });
@@ -492,9 +601,9 @@ where
                         };
                         execute_code_task_collab(
                             &mandate_id_c,
-                            &spec_owned,
+                            &collab_spec,
                             &sandbox_root,
-                            per_turn_timeout,
+                            timeouts,
                             &runner,
                             Some(worker_cancel),
                             |msg| {
@@ -510,9 +619,9 @@ where
                         };
                         execute_code_task_collab(
                             &mandate_id_c,
-                            &spec_owned,
+                            &collab_spec,
                             &sandbox_root,
-                            per_turn_timeout,
+                            timeouts,
                             &runner,
                             Some(worker_cancel),
                             |msg| {
@@ -521,7 +630,11 @@ where
                         )
                     };
                     let quotas = if uses_agy {
-                        harnesses.agy.query_subscription_quota()
+                        harnesses
+                            .query_quota("agy")
+                            .into_iter()
+                            .map(quota_reading_to_proto)
+                            .collect()
                     } else {
                         Vec::new()
                     };
@@ -571,12 +684,15 @@ where
                             .await?;
                             artifacts.push(report_ref);
 
+                            // 注：ESCALATE_HUMAN 场景目前仍以 Succeeded 结算并交付 Patch + 评审报告给人工审阅
+                            // （与 ordo 契约状态语义的进一步细化待后续确认）。
                             (
                                 MandateOutcome::Succeeded,
                                 Some(format!(
-                                    "Completed {} round(s); reviewer_approved={}, changed_files={}",
+                                    "Completed {} round(s); reviewer_approved={}, escalated={}, changed_files={}",
                                     collab.rounds_completed,
                                     collab.approved_by_reviewer,
+                                    collab.escalated_to_human,
                                     collab.extracted_patch.changed_files.join(", ")
                                 )),
                                 artifacts,
@@ -591,6 +707,32 @@ where
                 }
             }
             Some(mandate::Spec::CodePublish(spec)) => {
+                let publish_spec = match code_publish_to_publish_spec(spec, cfg) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        drop(renew_guard);
+                        drop(ev_tx);
+                        let _ = ev_forwarder.await;
+                        let _ = lease_client
+                            .complete_mandate_lease(CompleteMandateLeaseRequest {
+                                lease_id: lease_id.clone(),
+                                node_id: node_id.to_string(),
+                                boot_id: boot_id.to_string(),
+                                outcome: buffa::EnumValue::Known(MandateOutcome::Failed),
+                                summary: Some(format!("Invalid CodePublishSpec: {err}")),
+                                output_artifacts: Vec::new(),
+                                usage: MessageField::some(BudgetUsage {
+                                    wall_ms: started.elapsed().as_millis() as u64,
+                                    ..Default::default()
+                                }),
+                                completed_at: MessageField::some(now_ts()),
+                                ..Default::default()
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                };
+
                 let mut dl = spool_client
                     .download_spool_blob(DownloadSpoolBlobRequest {
                         spool_id: spec.patch_spool_id.clone(),
@@ -612,10 +754,9 @@ where
                     }
                 }
 
-                let spec_owned = (**spec).clone();
                 let staging_root = cfg.work_root.join("publish");
                 let pub_res = tokio::task::spawn_blocking(move || {
-                    execute_code_publish(&spec_owned, &patch_bytes, &staging_root)
+                    execute_code_publish(&publish_spec, &patch_bytes, &staging_root)
                 })
                 .await
                 .map_err(|e| Error::Other(format!("publish worker join error: {e}")))?;
@@ -658,16 +799,15 @@ where
                 }
             }
             _ => (
-                MandateOutcome::Succeeded,
-                Some("Mandate settled".into()),
+                MandateOutcome::Failed,
+                Some("Unsupported mandate spec on this orgy runner".into()),
                 Vec::new(),
             ),
         }
     };
 
     // 停止后台续租协程并排空所有实时事件后再提交结算
-    renew_done.store(true, Ordering::SeqCst);
-    renew_handle.abort();
+    drop(renew_guard);
     drop(ev_tx);
     let _ = ev_forwarder.await;
 
@@ -690,12 +830,6 @@ where
         .await
         .map_err(|e| Error::Config(format!("CompleteMandateLease 失败: {e}")))?;
 
-    if let Ok(mut set) = active_leases.lock() {
-        set.remove(&lease_id);
-    }
-    if let Ok(mut set) = cancelled_leases.lock() {
-        set.remove(&lease_id);
-    }
     println!("[orgy] 结算完成: mandate_id={mandate_id}, lease_id={lease_id}");
     Ok(())
 }
@@ -791,5 +925,21 @@ mod tests {
         assert_eq!(req.max_concurrency, 2);
         assert_eq!(req.capabilities.len(), 2);
         assert_eq!(req.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn 租约守卫在提前退出时自动释放槽位与取消标记() {
+        let active = Arc::new(Mutex::new(HashSet::from(["lease-1".to_string()])));
+        let cancelled = Arc::new(Mutex::new(HashSet::from(["lease-1".to_string()])));
+        {
+            let _guard = LeaseActiveGuard {
+                lease_id: "lease-1".into(),
+                active_leases: Arc::clone(&active),
+                cancelled_leases: Arc::clone(&cancelled),
+            };
+            assert!(active.lock().unwrap().contains("lease-1"));
+        }
+        assert!(active.lock().unwrap().is_empty());
+        assert!(cancelled.lock().unwrap().is_empty());
     }
 }

@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use yezelhlev::ordo::orgy::v1::{CodeTaskSpec, RoleAssignment, RunnerProfile};
 
-use orgy::collab::{SandboxRoleRunner, execute_code_task_collab};
+use orgy::collab::{
+    CollabSpec, CollabTimeouts, RoleAssignmentSpec, SandboxRoleRunner, execute_code_task_collab,
+};
 use orgy::control::{AgentConfig, run_agent_blocking};
-use orgy::error::Result;
+use orgy::error::{Error, Result};
 use orgy::harness::HarnessRegistry;
 use orgy::sandbox::{DockerSandboxConfig, DockerSandboxDriver, WorktreeSandboxDriver};
 
@@ -26,7 +27,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// 在本地独立执行一次多角色代码协作任务（Coder → Verify → Reviewer），产出纯文件树 Patch 与评审报告
+    /// 在本地独立执行一次多角色代码协作任务（Coder → Verify → Reviewer），产出 Patch 与评审报告
     Run {
         /// 目标 Git 仓库 URL 或本地路径
         #[arg(long, default_value = ".")]
@@ -37,7 +38,7 @@ pub enum Command {
         /// 任务目标描述
         #[arg(long)]
         goal: String,
-        /// Coder 角色 Agent 配置（如 agy:helium、dsh:default）
+        /// Coder 角色 Agent 配置（如 agy:helium、agy:gemini-4-neon-high、dsh:default）
         #[arg(long, default_value = "agy:helium")]
         coder: String,
         /// Reviewer 角色 Agent 配置（如 agy:neon、dsh:default）
@@ -49,19 +50,27 @@ pub enum Command {
         /// 每轮编码后执行的验证命令（可重复指定）
         #[arg(long = "verify")]
         verify_commands: Vec<String>,
+        /// 验证命令阶段是否允许访问公网（Docker 模式下默认断网）
+        #[arg(long, default_value_t = false)]
+        verify_network: bool,
+        /// 是否允许合法的二进制文件改动（默认拒绝）
+        #[arg(long, default_value_t = false)]
+        allow_binary: bool,
         /// 单轮超时秒数
         #[arg(long, default_value_t = 300)]
         turn_timeout_secs: u64,
+        /// 整单总超时秒数
+        #[arg(long, default_value_t = 900)]
+        total_timeout_secs: u64,
         /// 沙箱驱动模式：worktree（本机隔离）或 docker（容器隔离）
         #[arg(long, env = "ORGY_SANDBOX_MODE", default_value = "worktree")]
         sandbox_mode: String,
         /// Docker 沙箱镜像（仅 sandbox_mode=docker 时生效）
-        #[arg(
-            long,
-            env = "ORGY_DOCKER_IMAGE",
-            default_value = "orgy-sandbox:latest"
-        )]
+        #[arg(long, env = "ORGY_DOCKER_IMAGE", default_value = "orgy-sandbox:latest")]
         docker_image: String,
+        /// Docker 构建缓存挂载（格式 `<宿主机路径>:<容器内路径>`，可重复指定）
+        #[arg(long = "cache-mount")]
+        cache_mounts: Vec<String>,
         /// 沙箱临时工作目录根路径
         #[arg(long, env = "ORGY_WORK_ROOT", default_value = ".orgy-work")]
         work_root: PathBuf,
@@ -91,16 +100,24 @@ pub enum Command {
         /// 最大并发槽位
         #[arg(long, default_value_t = 2)]
         max_concurrency: u32,
+        /// 单轮超时秒数上限
+        #[arg(long, default_value_t = 300)]
+        turn_timeout_secs: u64,
         /// 沙箱驱动模式：worktree（本机隔离）或 docker（容器隔离）
         #[arg(long, env = "ORGY_SANDBOX_MODE", default_value = "worktree")]
         sandbox_mode: String,
         /// Docker 沙箱镜像（仅 sandbox_mode=docker 时生效）
-        #[arg(
-            long,
-            env = "ORGY_DOCKER_IMAGE",
-            default_value = "orgy-sandbox:latest"
-        )]
+        #[arg(long, env = "ORGY_DOCKER_IMAGE", default_value = "orgy-sandbox:latest")]
         docker_image: String,
+        /// Docker 构建缓存挂载（格式 `<宿主机路径>:<容器内路径>`，可重复指定）
+        #[arg(long = "cache-mount")]
+        cache_mounts: Vec<String>,
+        /// 验证命令阶段是否允许访问公网（Docker 模式下默认断网）
+        #[arg(long, default_value_t = false)]
+        verify_network: bool,
+        /// 是否允许合法的二进制文件改动（默认拒绝）
+        #[arg(long, default_value_t = false)]
+        allow_binary: bool,
         /// 沙箱与发布临时目录根路径
         #[arg(long, env = "ORGY_WORK_ROOT", default_value = ".orgy-agent-work")]
         work_root: PathBuf,
@@ -111,6 +128,25 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         once: bool,
     },
+}
+
+/// 解析 `<host_path>:<container_path>`（兼容 Windows 盘符，例如 `C:\cache:/root/.cargo`）。
+fn parse_cache_mount(raw: &str) -> Result<(PathBuf, String)> {
+    let idx = raw.rfind(":/").ok_or_else(|| {
+        Error::Config(format!(
+            "无效的 --cache-mount '{raw}'：请使用 `<宿主机路径>:<容器绝对路径>`（如 `C:\\.cargo:/root/.cargo`）"
+        ))
+    })?;
+    let host = raw[..idx].trim();
+    let container = raw[idx + 1..].trim();
+    if host.is_empty() || container.is_empty() {
+        return Err(Error::Config(format!("无效的 --cache-mount '{raw}'")));
+    }
+    Ok((PathBuf::from(host), container.to_string()))
+}
+
+fn parse_cache_mounts(items: &[String]) -> Result<Vec<(PathBuf, String)>> {
+    items.iter().map(|s| parse_cache_mount(s)).collect()
 }
 
 /// 命令分发。返回值即进程退出码：0 成功，1 需人工接管或未通过。
@@ -124,12 +160,17 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
             reviewer,
             max_rounds,
             verify_commands,
+            verify_network,
+            allow_binary,
             turn_timeout_secs,
+            total_timeout_secs,
             sandbox_mode,
             docker_image,
+            cache_mounts,
             work_root,
             out_dir,
         } => {
+            let parsed_mounts = parse_cache_mounts(&cache_mounts)?;
             let resolved_work_root = if work_root.is_absolute() {
                 work_root
             } else {
@@ -144,36 +185,39 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
                 repo
             };
 
-            let spec = CodeTaskSpec {
+            let spec = CollabSpec {
                 repo_url: resolved_repo,
                 base_ref,
                 goal_summary: goal,
                 role_assignments: vec![
-                    RoleAssignment {
+                    RoleAssignmentSpec {
                         role: "coder".into(),
                         agent_profile: coder,
-                        ..Default::default()
                     },
-                    RoleAssignment {
+                    RoleAssignmentSpec {
                         role: "reviewer".into(),
                         agent_profile: reviewer,
-                        ..Default::default()
                     },
                 ],
-                max_rounds: Some(max_rounds),
+                max_rounds,
                 verification_commands: verify_commands,
-                ..Default::default()
+                allow_binary_patch: allow_binary,
+                verify_allow_network: verify_network,
             };
 
             let run_id = format!("local-{}", uuid::Uuid::new_v4());
             let harnesses = HarnessRegistry::from_env();
             let sandbox_root = resolved_work_root.join("sandboxes");
             let log_root = resolved_work_root.join("logs");
-            let turn_timeout = Duration::from_secs(turn_timeout_secs.max(30));
+            let timeouts = CollabTimeouts::new(
+                Duration::from_secs(turn_timeout_secs.max(30)),
+                Duration::from_secs(total_timeout_secs.max(30)),
+            );
 
             let outcome = if sandbox_mode.eq_ignore_ascii_case("docker") {
                 let driver = DockerSandboxDriver::new(DockerSandboxConfig {
                     image: docker_image,
+                    cache_mounts: parsed_mounts,
                     log_root,
                     ..Default::default()
                 });
@@ -186,7 +230,7 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
                     &run_id,
                     &spec,
                     &sandbox_root,
-                    turn_timeout,
+                    timeouts,
                     &runner,
                     None,
                     |msg| println!("[orgy] {msg}"),
@@ -202,7 +246,7 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
                     &run_id,
                     &spec,
                     &sandbox_root,
-                    turn_timeout,
+                    timeouts,
                     &runner,
                     None,
                     |msg| println!("[orgy] {msg}"),
@@ -219,12 +263,22 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
             println!("最终结论   : {verdict_label}");
             println!("完成轮次   : {}", outcome.rounds_completed);
             println!("耗时       : {} ms", outcome.total_wall_ms);
-            println!("变更文件数 : {}", outcome.extracted_patch.changed_files.len());
+            println!(
+                "变更文件数 : {} (+{} / -{})",
+                outcome.extracted_patch.file_stats.len(),
+                outcome.extracted_patch.total_insertions(),
+                outcome.extracted_patch.total_deletions()
+            );
+            println!("删除文件数 : {}", outcome.extracted_patch.deleted_files().len());
             println!("Patch 大小 : {} bytes", outcome.extracted_patch.bytes_len);
             println!("SHA-256    : {}", outcome.extracted_patch.sha256_hex);
 
             if let Some(dir) = out_dir {
-                let target = if dir.is_absolute() { dir } else { cwd.join(dir) };
+                let target = if dir.is_absolute() {
+                    dir
+                } else {
+                    cwd.join(dir)
+                };
                 fs::create_dir_all(&target)?;
                 let patch_path = target.join("changes.patch");
                 let report_path = target.join("review-report.md");
@@ -242,12 +296,17 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
             node_id,
             capabilities,
             max_concurrency,
+            turn_timeout_secs,
             sandbox_mode,
             docker_image,
+            cache_mounts,
+            verify_network,
+            allow_binary,
             work_root,
             dry_run,
             once,
         } => {
+            let parsed_mounts = parse_cache_mounts(&cache_mounts)?;
             let caps: Vec<String> = capabilities
                 .split(',')
                 .map(str::trim)
@@ -258,12 +317,15 @@ pub fn dispatch(cwd: &Path, cli: Cli) -> Result<u8> {
                 ordo_url,
                 token,
                 node_id,
-                profile: RunnerProfile::Full,
                 capabilities: caps,
                 max_concurrency,
                 lease_ttl_seconds: 60,
+                per_turn_timeout_secs: turn_timeout_secs,
                 sandbox_mode,
                 docker_image,
+                docker_cache_mounts: parsed_mounts,
+                verify_allow_network: verify_network,
+                allow_binary_patch: allow_binary,
                 work_root: if work_root.is_absolute() {
                     work_root
                 } else {
